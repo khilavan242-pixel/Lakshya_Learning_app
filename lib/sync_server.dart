@@ -1,4 +1,7 @@
 import 'dart:convert';
+import 'parent_zone.dart';
+import 'quiz_records.dart';
+import 'teacher_page.dart';
 import 'dart:io';
 import 'package:shelf/shelf.dart';
 import 'package:shelf/shelf_io.dart' as shelf_io;
@@ -56,7 +59,7 @@ class TVSyncServer {
   static const Map<String, String> _corsHeaders = {
     'access-control-allow-origin': '*',
     'access-control-allow-methods': 'GET, POST, OPTIONS',
-    'access-control-allow-headers': 'content-type, x-code',
+    'access-control-allow-headers': 'content-type, x-code, x-pin',
     'access-control-allow-private-network': 'true',
   };
 
@@ -303,6 +306,49 @@ class TVSyncServer {
     // ---- QUIZ MANAGER (paste / upload JSON from the phone) ----
     router.get('/quiz', (Request request) {
       return Response.ok(_quizPageHtml, headers: {'content-type': 'text/html; charset=utf-8'});
+    });
+
+    // ---- TEACHER BOARD (protected by the Parent PIN when one is set) ----
+    router.get('/teacher', (Request request) {
+      return Response.ok(kTeacherPageHtml, headers: {'content-type': 'text/html; charset=utf-8'});
+    });
+
+    Future<bool> teacherOk(Request r) async {
+      final pin = await ParentPrefs.pin();
+      return pin.isEmpty || r.headers['x-pin'] == pin;
+    }
+
+    /// The rows the page selected, looked up again on the TV.
+    Future<List<BoardRow>> picked(Map<String, dynamic> body) async {
+      final wanted = <String>{for (final e in body['items'] as List) json.encode([(e as Map)['pid'], e['key']])};
+      return (await QuizLog.rows()).where((BoardRow r) => wanted.contains(json.encode([r.pid, r.key]))).toList();
+    }
+
+    router.get('/api/teacher/data', (Request r) async {
+      if (!await teacherOk(r)) return Response.forbidden('PIN needed');
+      return _guard(() async => {'rows': [for (final row in await QuizLog.rows()) row.toJson()]});
+    });
+
+    router.post('/api/teacher/status', (Request r) async {
+      if (!await teacherOk(r)) return Response.forbidden('PIN needed');
+      return _guard(() async {
+        final body = await _body(r);
+        final status = body['status'] == 'remembered' ? 'remembered' : 'retaught';
+        await QuizLog.setStatus([for (final row in await picked(body)) (pid: row.pid, key: row.key)], status);
+        return {'status': 'ok'};
+      });
+    });
+
+    router.post('/api/teacher/quiz', (Request r) async {
+      if (!await teacherOk(r)) return Response.forbidden('PIN needed');
+      return _guard(() async {
+        final body = await _body(r);
+        final set = await QuizLog.createQuiz(await picked(body),
+            name: '${body['name'] ?? ''}', count: (body['count'] as num?)?.toInt() ?? 0, mostWrongFirst: body['order'] == 'wrong');
+        if (set == null) throw Exception('No questions selected');
+        onChanged();
+        return {'title': set.title, 'count': set.questions.length};
+      });
     });
 
     router.get('/api/quiz/sample', (Request request) {

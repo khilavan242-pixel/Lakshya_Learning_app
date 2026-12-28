@@ -15,7 +15,9 @@ import 'picture_pack.dart';
 import 'players.dart';
 import 'quick_learn.dart';
 import 'quiz_model.dart';
+import 'quiz_records.dart';
 import 'speech_service.dart';
+import 'teacher_board.dart';
 
 // ======================================================================
 // QUIZ GAME UI: choose (4 options), true/false, one-word, fill-in-the-blank,
@@ -242,6 +244,16 @@ class _QuizHomeScreenState extends State<QuizHomeScreen> {
         ),
         ActionButton(
           s: s,
+          icon: Icons.school_rounded,
+          label: 'Teacher Board',
+          color: const Color(0xFF8D6E63),
+          onPressed: () async {
+            await openTeacherBoard(context);
+            await reload();
+          },
+        ),
+        ActionButton(
+          s: s,
           icon: Icons.add_photo_alternate_rounded,
           label: 'My Pictures',
           color: const Color(0xFF7E57C2),
@@ -318,6 +330,7 @@ class _QuizPlayScreenState extends State<QuizPlayScreen> with WidgetsBindingObse
   bool _finished = false;
   int _token = 0;
   String _message = '';
+  String? _given; // the first wrong answer of this question
 
   // choice
   List<int> _order = <int>[];
@@ -358,6 +371,7 @@ class _QuizPlayScreenState extends State<QuizPlayScreen> with WidgetsBindingObse
     Speaker.instance.stop();
     Speaker.instance.rate = Speaker.normalRate;
     _keepAwake(false);
+    if (_ready && !_finished && _items.isNotEmpty) _leaveQuestion(); // left after a wrong try
     super.dispose();
   }
 
@@ -404,6 +418,7 @@ class _QuizPlayScreenState extends State<QuizPlayScreen> with WidgetsBindingObse
     final q = _items[_i].q;
     _locked = false;
     _firstTry = true;
+    _given = null;
     _message = _items[_i].repeat ? '🔁 Let\'s try this one again!' : '';
     _wrongPos.clear();
     _rightPos = -1;
@@ -461,14 +476,12 @@ class _QuizPlayScreenState extends State<QuizPlayScreen> with WidgetsBindingObse
   }
 
   // ------------------------------------------------------ remembering
-  String _answerText(QuizQuestion q) {
-    if (q.type == 'tf') {
-      final hi = Speaker.isHindi(q.question);
-      return q.correctIndex == 0 ? (hi ? 'सही' : 'True') : (hi ? 'गलत' : 'False');
-    }
-    if (q.isChoice) return q.options[q.correctIndex];
-    if (q.answers.isNotEmpty) return q.answers.first;
-    return '';
+  String _answerText(QuizQuestion q) => q.type == 'match' ? '' : quizAnswerText(q);
+
+  /// Fluency + the permanent record for the Teacher Board.
+  void _remember(QuizItem item, bool clean) {
+    Mastery.record(item.key, clean: clean);
+    QuizLog.record(item.quizId, item.q, clean: clean, given: _given);
   }
 
   void _requeue(QuizItem item, int gap) {
@@ -485,6 +498,7 @@ class _QuizPlayScreenState extends State<QuizPlayScreen> with WidgetsBindingObse
   void _finishQuestion({required bool clean}) {
     final item = _items[_i];
     if (!_done.add(item)) return;
+    _remember(item, clean);
     if (clean) {
       if (!item.repeat) _correct++;
       Mistakes.remove(item.q);
@@ -542,6 +556,7 @@ class _QuizPlayScreenState extends State<QuizPlayScreen> with WidgetsBindingObse
       setState(() => _rightPos = pos);
       _markCorrect();
     } else if (PlayerStore.active.retries) {
+      _given ??= _choiceText(q, pos);
       _quizSfx(false);
       setState(() {
         _wrongPos.add(pos);
@@ -549,12 +564,19 @@ class _QuizPlayScreenState extends State<QuizPlayScreen> with WidgetsBindingObse
         _message = 'Try again 🙂';
       });
     } else {
+      _given ??= _choiceText(q, pos);
       setState(() {
         _wrongPos.add(pos);
         _rightPos = _order.indexOf(q.correctIndex);
       });
       _revealAndNext('Answer: ${_answerText(q)}');
     }
+  }
+
+  String _choiceText(QuizQuestion q, int pos) {
+    if (q.type != 'tf') return q.options[_order[pos]];
+    final hi = Speaker.isHindi(q.question);
+    return _order[pos] == 0 ? (hi ? 'सही' : 'True') : (hi ? 'गलत' : 'False');
   }
 
   void _hintChoice() {
@@ -591,7 +613,10 @@ class _QuizPlayScreenState extends State<QuizPlayScreen> with WidgetsBindingObse
     final ok = _q.answers.any((String a) => _norm(a) == t);
     if (ok) {
       _markCorrect();
-    } else if (PlayerStore.active.retries) {
+      return;
+    }
+    _given ??= _typed.trim();
+    if (PlayerStore.active.retries) {
       _quizSfx(false);
       setState(() {
         _firstTry = false;
@@ -660,6 +685,7 @@ class _QuizPlayScreenState extends State<QuizPlayScreen> with WidgetsBindingObse
         });
       }
     } else {
+      _given ??= '${q.pairs[_selLeft][0]} → ${q.pairs[pairIdx][1]}';
       _quizSfx(false);
       setState(() {
         _firstTry = false;
@@ -679,6 +705,7 @@ class _QuizPlayScreenState extends State<QuizPlayScreen> with WidgetsBindingObse
     if (_firstTry || _locked || !_done.add(item)) return;
     _needPractice++;
     Mistakes.add(item.quizId, item.q);
+    _remember(item, false);
   }
 
   void _present() {

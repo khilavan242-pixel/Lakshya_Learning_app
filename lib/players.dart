@@ -1,4 +1,5 @@
 import 'dart:math' as math;
+import 'quiz_records.dart';
 import 'package:flutter/material.dart';
 import 'app_store.dart';
 import 'doc_store.dart';
@@ -206,6 +207,7 @@ class PlayerStore {
     if (players.length <= 1) return;
     players.removeWhere((Player p) => p.id == id);
     await Mastery.deleteFor(id);
+    await QuizLog.deleteFor(id);
     await Progress.deleteFor(id);
     await MathReview.reset(id);
     if (activeId == id) {
@@ -222,6 +224,7 @@ class PlayerStore {
     } else {
       await Mastery.deleteFor(id);
     }
+    await QuizLog.deleteFor(id);
     await MathReview.reset(id);
   }
 }
