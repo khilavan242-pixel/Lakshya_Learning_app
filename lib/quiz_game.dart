@@ -2,6 +2,7 @@ import 'dart:io';
 import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:wakelock_plus/wakelock_plus.dart';
 import 'app_store.dart';
 import 'core_audio_models.dart';
 import 'doc_store.dart';
@@ -23,14 +24,23 @@ import 'speech_service.dart';
 // ======================================================================
 
 class QuizPrefs {
-  static bool speak = true;
+  /// Read aloud: 0 = off, 1 = question only, 2 = question + options.
+  static int readMode = 1;
+  static bool get speak => readMode > 0;
+  static int speed = 2; // 0 very slow, 1 slow, 2 normal, 3 fast
+  static int think = 10; // Auto Play: seconds before the answer is shown
+  static const List<String> readNames = <String>['Off', 'Question', 'Question + Options'];
+  static const List<String> speedNames = <String>['Very slow', 'Slow', 'Normal', 'Fast'];
+  static const List<double> rates = <double>[0.25, 0.33, Speaker.normalRate, 0.52];
   static bool shuffle = true;
   static bool explain = true; // show / read the explanation after an answer
   static bool slow = false; // longer pause after each answer
 
   static Future<void> load() async {
     final kv = await AppKV.open();
-    speak = kv.getBool('quiz_speak') ?? true;
+    readMode = (int.tryParse(kv.getString('quiz_read') ?? '') ?? ((kv.getBool('quiz_speak') ?? true) ? 1 : 0)).clamp(0, 2).toInt();
+    speed = (int.tryParse(kv.getString('quiz_speed') ?? '') ?? 2).clamp(0, 3).toInt();
+    think = int.tryParse(kv.getString('quiz_think') ?? '') ?? 10;
     shuffle = kv.getBool('quiz_shuffle') ?? true;
     explain = kv.getBool('quiz_explain') ?? true;
     slow = kv.getBool('quiz_slow') ?? false;
@@ -38,7 +48,9 @@ class QuizPrefs {
 
   static Future<void> save() async {
     final kv = await AppKV.open();
-    await kv.setBool('quiz_speak', speak);
+    await kv.setString('quiz_read', '$readMode');
+    await kv.setString('quiz_speed', '$speed');
+    await kv.setString('quiz_think', '$think');
     await kv.setBool('quiz_shuffle', shuffle);
     await kv.setBool('quiz_explain', explain);
     await kv.setBool('quiz_slow', slow);
@@ -191,10 +203,10 @@ class _QuizHomeScreenState extends State<QuizHomeScreen> {
         ActionButton(
           s: s,
           icon: Icons.record_voice_over_rounded,
-          label: QuizPrefs.speak ? 'Read: ON' : 'Read: OFF',
+          label: 'Read: ${QuizPrefs.readNames[QuizPrefs.readMode]}',
           color: const Color(0xFF00ACC1),
           onPressed: () {
-            setState(() => QuizPrefs.speak = !QuizPrefs.speak);
+            setState(() => QuizPrefs.readMode = (QuizPrefs.readMode + 1) % 3);
             QuizPrefs.save();
           },
         ),
@@ -286,7 +298,14 @@ class QuizPlayScreen extends StatefulWidget {
   State<QuizPlayScreen> createState() => _QuizPlayScreenState();
 }
 
-class _QuizPlayScreenState extends State<QuizPlayScreen> {
+class _QuizPlayScreenState extends State<QuizPlayScreen> with WidgetsBindingObserver {
+  // Auto Play + menu
+  bool _auto = false;
+  bool _usedAuto = false; // a round with Auto Play is not a score
+  bool _menuOpen = false;
+  bool _ready = false; // settings loaded, questions built
+  int _autoRun = 0;
+  final Set<QuizItem> _done = <QuizItem>{}; // already counted, never counted twice
   List<QuizItem> _items = <QuizItem>[];
   final Map<String, int> _repeatCount = <String, int>{};
   int _baseCount = 0;
@@ -319,17 +338,50 @@ class _QuizPlayScreenState extends State<QuizPlayScreen> {
   @override
   void initState() {
     super.initState();
-    _begin();
+    WidgetsBinding.instance.addObserver(this);
+    _start();
+  }
+
+  Future<void> _start() async {
+    await QuizPrefs.load(); // chapter screens open the quiz without loading the settings
+    if (!mounted) return;
+    Speaker.instance.rate = QuizPrefs.rates[QuizPrefs.speed];
+    _ready = true;
+    setState(_begin);
     _autoSpeak();
   }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _autoRun++;
     Speaker.instance.stop();
+    Speaker.instance.rate = Speaker.normalRate;
+    _keepAwake(false);
     super.dispose();
   }
 
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.paused) {
+      _autoRun++;
+      Speaker.instance.stop();
+    } else if (state == AppLifecycleState.resumed && _auto && !_menuOpen && !_finished) {
+      setState(_resetQuestion);
+      _autoStep();
+    }
+  }
+
+  /// The screen does not dim or lock while a quiz is running.
+  void _keepAwake(bool on) {
+    WakelockPlus.toggle(enable: on).catchError((Object _) {});
+  }
+
   void _begin() {
+    _auto = false;
+    _usedAuto = false;
+    _autoRun++;
+    _done.clear();
     _items = widget.builder();
     _repeatCount.clear();
     _baseCount = _items.length;
@@ -337,6 +389,7 @@ class _QuizPlayScreenState extends State<QuizPlayScreen> {
     _i = 0;
     _correct = 0;
     _finished = false;
+    _keepAwake(_items.isNotEmpty);
     if (_items.isNotEmpty) _resetQuestion();
   }
 
@@ -384,10 +437,10 @@ class _QuizPlayScreenState extends State<QuizPlayScreen> {
 
   void _autoSpeak() {
     if (_items.isEmpty) return;
-    if (QuizPrefs.speak && PlayerStore.active.speak) _say(withOptions: false);
+    if (QuizPrefs.speak && PlayerStore.active.speak) _say(withOptions: QuizPrefs.readMode == 2);
   }
 
-  void _say({bool withOptions = true}) {
+  Future<void> _say({bool withOptions = true}) async {
     if (_finished || _items.isEmpty) return;
     final q = _q;
     final parts = <String>[_spoken(q.question)];
@@ -397,9 +450,9 @@ class _QuizPlayScreenState extends State<QuizPlayScreen> {
       }
     }
     if (parts.length == 1 && q.lang.isNotEmpty) {
-      Speaker.instance.speak(parts.first, lang: q.lang);
+      await Speaker.instance.speak(parts.first, lang: q.lang);
     } else {
-      Speaker.instance.speakAll(parts);
+      await Speaker.instance.speakAll(parts);
     }
   }
 
@@ -431,6 +484,7 @@ class _QuizPlayScreenState extends State<QuizPlayScreen> {
   /// Not clean -> it comes back a few questions later (and in later rounds) until learned.
   void _finishQuestion({required bool clean}) {
     final item = _items[_i];
+    if (!_done.add(item)) return;
     if (clean) {
       if (!item.repeat) _correct++;
       Mistakes.remove(item.q);
@@ -443,7 +497,10 @@ class _QuizPlayScreenState extends State<QuizPlayScreen> {
 
   void _scheduleNext(int ms) {
     final token = _token;
-    Future<void>.delayed(Duration(milliseconds: QuizPrefs.slow ? (ms * 1.8).round() : ms), () {
+    // a slower voice needs more time before the next question
+    final voice = QuizPrefs.speak ? const <double>[1.8, 1.4, 1.0, 1.0][QuizPrefs.speed] : 1.0;
+    final factor = math.max(voice, QuizPrefs.slow ? 1.8 : 1.0);
+    Future<void>.delayed(Duration(milliseconds: (ms * factor).round()), () {
       if (mounted && token == _token) _next();
     });
   }
@@ -562,11 +619,6 @@ class _QuizPlayScreenState extends State<QuizPlayScreen> {
     });
   }
 
-  void _skip() {
-    if (_locked || _finished) return;
-    _revealAndNext('Answer: ${_answerText(_q)}');
-  }
-
   void _typeKey(String v) {
     if (_locked) return;
     CardStore.keyClick();
@@ -602,8 +654,9 @@ class _QuizPlayScreenState extends State<QuizPlayScreen> {
       });
       if (QuizPrefs.speak) Speaker.instance.speak(q.pairs[pairIdx][1]);
       if (_matched.length == q.pairs.length) {
+        final token = _token;
         Future<void>.delayed(const Duration(milliseconds: 700), () {
-          if (mounted) _markCorrect();
+          if (mounted && token == _token && !_locked) _markCorrect();
         });
       }
     } else {
@@ -620,23 +673,161 @@ class _QuizPlayScreenState extends State<QuizPlayScreen> {
     }
   }
 
+  /// A question left after a wrong try still goes to the Mistakes notebook.
+  void _leaveQuestion() {
+    final item = _items[_i];
+    if (_firstTry || _locked || !_done.add(item)) return;
+    _needPractice++;
+    Mistakes.add(item.quizId, item.q);
+  }
+
+  void _present() {
+    if (_auto) {
+      _autoStep();
+    } else {
+      _autoSpeak();
+    }
+  }
+
+  void _previous() {
+    if (_i == 0) return _present();
+    setState(() {
+      _i--;
+      _resetQuestion();
+    });
+    _present();
+  }
+
+  /// Auto Play: read the question, wait, show and read the answer, move on.
+  Future<void> _autoStep() async {
+    final run = ++_autoRun;
+    bool live() => mounted && _auto && !_menuOpen && !_finished && run == _autoRun;
+    if (!live()) return;
+    final q = _q;
+    final item = _items[_i];
+    setState(() {
+      _locked = true;
+      _message = '▶ Auto Play';
+    });
+    const limit = Duration(seconds: 90);
+    if (QuizPrefs.speak) {
+      await _say(withOptions: QuizPrefs.readMode == 2).timeout(limit, onTimeout: () {});
+    }
+    if (!live()) return;
+    await Future<void>.delayed(Duration(seconds: QuizPrefs.think));
+    if (!live()) return;
+    final why = QuizPrefs.explain ? q.explanation : '';
+    _done.add(item); // the answer was shown, so it does not count for the child
+    setState(() {
+      if (q.isChoice || q.type == 'tf') _rightPos = _order.indexOf(q.correctIndex);
+      if (q.type == 'match') _matched.addAll(List<int>.generate(q.pairs.length, (int k) => k));
+      if (q.isTyped) _typed = _answerText(q);
+      final answer = _answerText(q);
+      _message = why.isNotEmpty ? '💡 $why' : (answer.isEmpty ? '✔ Matched' : 'Answer: $answer');
+    });
+    if (QuizPrefs.speak) {
+      final parts = q.type == 'match' ? <String>[for (final pair in q.pairs) '${pair[0]}, ${pair[1]}'] : <String>[_answerText(q), why];
+      await Speaker.instance.speakAll(parts).timeout(limit, onTimeout: () {});
+    }
+    if (!live()) return;
+    await Future<void>.delayed(const Duration(seconds: 3));
+    if (!live()) return;
+    _next();
+  }
+
+  Future<void> _openMenu() async {
+    if (_menuOpen || _finished || _items.isEmpty) return;
+    _menuOpen = true;
+    _token++; // pause: cancel pending timers
+    _autoRun++;
+    Speaker.instance.stop();
+    _keepAwake(false);
+    setState(() => _flashRight = -1);
+    final q = _q;
+    final action = await showDialog<String>(
+      context: context,
+      builder: (BuildContext ctx) => _QuizMenu(
+        auto: _auto,
+        canHint: PlayerStore.active.hints && (q.isChoice || q.isTyped) && !_locked && !_auto,
+        canPrevious: _i > 0,
+      ),
+    );
+    _menuOpen = false;
+    if (!mounted) return;
+    Speaker.instance.rate = QuizPrefs.rates[QuizPrefs.speed];
+    if (action == 'exit') {
+      Navigator.maybePop(context);
+      return;
+    }
+    _keepAwake(true);
+    switch (action) {
+      case 'restart':
+        _restart();
+        return;
+      case 'next':
+        _leaveQuestion();
+        _next();
+        return;
+      case 'previous':
+        _leaveQuestion();
+        _previous();
+        return;
+      case 'auto':
+        if (_auto) {
+          _auto = false;
+          if (_done.contains(_items[_i])) {
+            _next();
+          } else {
+            setState(_resetQuestion);
+            _autoSpeak();
+          }
+        } else {
+          _leaveQuestion();
+          _auto = true;
+          _usedAuto = true;
+          setState(_resetQuestion);
+          _autoStep();
+        }
+        return;
+    }
+    if (_auto) {
+      setState(_resetQuestion);
+      _autoStep();
+    } else if (_locked) {
+      _next();
+    } else if (q.type == 'match' && _matched.length == q.pairs.length) {
+      _markCorrect();
+    } else if (action == 'say') {
+      _say();
+    } else if (action == 'hint') {
+      if (q.isTyped) {
+        _hintTyped();
+      } else {
+        _hintChoice();
+      }
+    }
+  }
+
   void _next() {
     if (_i + 1 >= _items.length) {
-      QuizStore.recordScore(widget.scoreId, _correct, _baseCount);
+      if (!_usedAuto) QuizStore.recordScore(widget.scoreId, _correct, _baseCount);
+      _auto = false;
+      _autoRun++;
+      _keepAwake(false);
       final more = widget.master && widget.builder().isNotEmpty;
       setState(() {
         _moreLeft = more;
         _finished = true;
         _token++;
       });
-      if (_baseCount > 0 && _correct * 2 >= _baseCount) _quizSfx(true);
+      if (!_usedAuto && _baseCount > 0 && _correct * 2 >= _baseCount) _quizSfx(true);
       return;
     }
     setState(() {
       _i++;
       _resetQuestion();
     });
-    _autoSpeak();
+    _present();
   }
 
   KeyEventResult _handleKey(FocusNode node, KeyEvent event) {
@@ -653,6 +844,10 @@ class _QuizPlayScreenState extends State<QuizPlayScreen> {
     if (event is KeyRepeatEvent) return KeyEventResult.ignored;
     if (k == LogicalKeyboardKey.f1 || k == LogicalKeyboardKey.colorF2Yellow) {
       _say();
+      return KeyEventResult.handled;
+    }
+    if (k == LogicalKeyboardKey.contextMenu || (!q.isTyped && event.character?.toLowerCase() == 'm')) {
+      _openMenu();
       return KeyEventResult.handled;
     }
     if (k == LogicalKeyboardKey.escape) {
@@ -788,7 +983,6 @@ class _QuizPlayScreenState extends State<QuizPlayScreen> {
   Widget _typedLayout(double s) {
     final q = _q;
     final shown = _typed.isEmpty ? (_hindiKb ? 'उत्तर लिखें…' : 'Type your answer…') : _typed;
-    final hints = PlayerStore.active.hints;
     return LayoutBuilder(builder: (BuildContext context, BoxConstraints box) {
       final leftW = box.maxWidth * 0.36;
       return Row(
@@ -833,8 +1027,6 @@ class _QuizPlayScreenState extends State<QuizPlayScreen> {
                   runSpacing: 8 * s,
                   children: [
                     ActionButton(s: s, icon: Icons.check_circle_rounded, label: 'Check', color: const Color(0xFF22C55E), onPressed: _check),
-                    if (hints) ActionButton(s: s, icon: Icons.lightbulb_rounded, label: 'Hint', color: const Color(0xFFF59E0B), onPressed: _hintTyped),
-                    ActionButton(s: s, icon: Icons.skip_next_rounded, label: 'Skip', color: const Color(0xFF6366F1), onPressed: _skip),
                   ],
                 ),
               ],
@@ -919,6 +1111,8 @@ class _QuizPlayScreenState extends State<QuizPlayScreen> {
     final size = MediaQuery.of(context).size;
     final title = '${widget.emoji} ${widget.title}';
 
+    if (!_ready) return ScreenFrame(title: title, body: const SizedBox.shrink());
+
     if (_items.isEmpty) {
       if (widget.master) {
         return ScreenFrame(
@@ -950,10 +1144,10 @@ class _QuizPlayScreenState extends State<QuizPlayScreen> {
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
-              Text(stars == 0 ? '💪' : ('⭐' * stars), style: TextStyle(fontSize: 70 * s)),
+              Text(_usedAuto ? '📖' : (stars == 0 ? '💪' : ('⭐' * stars)), style: TextStyle(fontSize: 70 * s)),
               SizedBox(height: 8 * s),
-              Text('$_correct / $_baseCount first-time correct', style: kidText(38 * s)),
-              if (_needPractice > 0)
+              Text(_usedAuto ? 'Auto Play finished' : '$_correct / $_baseCount first-time correct', style: kidText(38 * s)),
+              if (!_usedAuto && _needPractice > 0)
                 Padding(
                   padding: EdgeInsets.only(top: 8 * s),
                   child: Text('🔁 $_needPractice question(s) will come back until you know them', style: kidText(20 * s, w: FontWeight.w600)),
@@ -1012,17 +1206,75 @@ class _QuizPlayScreenState extends State<QuizPlayScreen> {
         actions: isPhone(context)
             ? [
                 Text('${_i + 1}/${_items.length} ⭐$_correct', style: kidText(18)),
-                if (q.isChoice && PlayerStore.active.hints) _miniButton(Icons.lightbulb_rounded, const Color(0xFFF59E0B), _hintChoice, 'Hint'),
-                _miniButton(Icons.volume_up_rounded, const Color(0xFF00ACC1), _say, 'Say'),
+                _miniButton(Icons.menu_rounded, const Color(0xFF00ACC1), _openMenu, 'Menu'),
               ]
             : [
-          Text('${_i + 1}/${_items.length}  ⭐$_correct', style: kidText(24 * s)),
-          SizedBox(width: 12 * s),
-          if (q.isChoice && PlayerStore.active.hints) ActionButton(s: s, icon: Icons.lightbulb_rounded, label: 'Hint', color: const Color(0xFFF59E0B), onPressed: _hintChoice),
-          if (q.isChoice && PlayerStore.active.hints) SizedBox(width: 10 * s),
-          ActionButton(s: s, icon: Icons.volume_up_rounded, label: 'Say', color: const Color(0xFF00ACC1), onPressed: _say),
-        ],
+                Text('${_i + 1}/${_items.length}  ⭐$_correct', style: kidText(24 * s)),
+                SizedBox(width: 12 * s),
+                ActionButton(s: s, icon: Icons.menu_rounded, label: 'Menu', color: const Color(0xFF00ACC1), onPressed: _openMenu),
+              ],
         body: body,
+      ),
+    );
+  }
+}
+
+// ----------------------------------------------------------------------
+// ☰ MENU (all quiz buttons and reading settings)
+// ----------------------------------------------------------------------
+class _QuizMenu extends StatefulWidget {
+  final bool auto;
+  final bool canHint;
+  final bool canPrevious;
+  const _QuizMenu({required this.auto, required this.canHint, required this.canPrevious});
+  @override
+  State<_QuizMenu> createState() => _QuizMenuState();
+}
+
+class _QuizMenuState extends State<_QuizMenu> {
+  void _set(VoidCallback change) {
+    setState(change);
+    QuizPrefs.save();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final s = uiScale(context);
+    Widget button(IconData icon, String label, Color color, VoidCallback onTap, {bool autofocus = false}) =>
+        ActionButton(s: s, icon: icon, label: label, color: color, autofocus: autofocus, onPressed: onTap);
+    void done(String action) => Navigator.pop(context, action);
+    const blue = Color(0xFF6366F1);
+    const teal = Color(0xFF00897B);
+    return Dialog(
+      backgroundColor: const Color(0xFF1E1B4B),
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(28 * s)),
+      child: SingleChildScrollView(
+        padding: EdgeInsets.all(22 * s),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Text('☰ Menu', style: kidText(28 * s)),
+            SizedBox(height: 16 * s),
+            Wrap(
+              alignment: WrapAlignment.center,
+              spacing: 12 * s,
+              runSpacing: 12 * s,
+              children: [
+                button(Icons.play_arrow_rounded, 'Resume', const Color(0xFF22C55E), () => done('resume'), autofocus: true),
+                if (widget.canPrevious) button(Icons.skip_previous_rounded, 'Previous', blue, () => done('previous')),
+                button(Icons.skip_next_rounded, 'Next', blue, () => done('next')),
+                button(Icons.volume_up_rounded, 'Read now', blue, () => done('say')),
+                if (widget.canHint) button(Icons.lightbulb_rounded, 'Hint', const Color(0xFFF59E0B), () => done('hint')),
+                button(Icons.slideshow_rounded, widget.auto ? 'Stop Auto Play' : 'Auto Play', const Color(0xFFEC407A), () => done('auto')),
+                button(Icons.record_voice_over_rounded, 'Read: ${QuizPrefs.readNames[QuizPrefs.readMode]}', teal, () => _set(() => QuizPrefs.readMode = (QuizPrefs.readMode + 1) % 3)),
+                button(Icons.speed_rounded, 'Speed: ${QuizPrefs.speedNames[QuizPrefs.speed]}', teal, () => _set(() => QuizPrefs.speed = (QuizPrefs.speed + 1) % 4)),
+                button(Icons.timer_rounded, 'Thinking time: ${QuizPrefs.think}s', teal, () => _set(() => QuizPrefs.think = QuizPrefs.think == 5 ? 10 : (QuizPrefs.think == 10 ? 15 : 5))),
+                button(Icons.replay_rounded, 'Restart', const Color(0xFF7E57C2), () => done('restart')),
+                button(Icons.exit_to_app_rounded, 'Exit', const Color(0xFFEF4444), () => done('exit')),
+              ],
+            ),
+          ],
+        ),
       ),
     );
   }

@@ -17,6 +17,7 @@ dependencies:
   flutter_tts: ^4.0.2
   image_picker: ^1.1.2
   google_mlkit_text_recognition: ^0.15.0
+  wakelock_plus: ^1.2.8
 
 dev_dependencies:
   flutter_test:

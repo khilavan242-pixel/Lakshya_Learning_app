@@ -12,6 +12,10 @@ class Speaker {
   String _lang = '';
   int _gen = 0;
 
+  /// Reading speed (the Quiz screen changes it and puts it back when closed).
+  static const double normalRate = 0.42;
+  double rate = normalRate;
+
   /// True when the text contains Devanagari (Hindi) letters.
   static bool isHindi(String text) {
     for (final r in text.runes) {
@@ -25,7 +29,7 @@ class Speaker {
     _ready = true;
     try {
       await _tts.awaitSpeakCompletion(true);
-      await _tts.setSpeechRate(0.42);
+      await _tts.setSpeechRate(rate);
       await _tts.setPitch(1.05);
       await _tts.setVolume(1.0);
     } catch (_) {}
@@ -61,6 +65,7 @@ class Speaker {
     try {
       await _init();
       await _tts.stop();
+      await _tts.setSpeechRate(rate);
       if (myGen != _gen) return;
       await _setLang(lang ?? (isHindi(t) ? 'hi' : 'en'));
       if (myGen != _gen) return;
@@ -75,6 +80,7 @@ class Speaker {
     try {
       await _init();
       await _tts.stop();
+      await _tts.setSpeechRate(rate);
       for (final part in parts) {
         if (myGen != _gen) return;
         final t = part.trim();
